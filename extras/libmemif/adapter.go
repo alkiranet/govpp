@@ -237,6 +237,51 @@ govpp_is_buffer_chained(memif_buffer_t *buffers, int index)
     return buffers[index].flags & MEMIF_BUFFER_FLAG_NEXT;
 }
 
+// Receive up to max_bufs buffers from queue qid and copy the packets back to back into dst.
+// The length of each packet (all buffers of a chain together) is stored in lens. A chain cut
+// by the end of the burst is completed with single-buffer reads (at most max_extra), so a
+// packet is never split across calls. The caller sizes dst for max_bufs + max_extra buffers.
+// All received buffers are returned to the ring before this function returns. Returns the
+// number of packets copied, or a negative memif error code.
+static int
+govpp_rx_burst_into(memif_conn_handle_t conn, uint16_t qid, memif_buffer_t *bufs,
+		    uint16_t max_bufs, uint16_t max_extra, uint8_t *dst, uint32_t dst_cap,
+		    uint32_t *lens, uint32_t max_pkts)
+{
+	uint16_t rx = 0, more = 0;
+	int err = memif_rx_burst(conn, qid, bufs, max_bufs, &rx);
+	if (err != MEMIF_ERR_SUCCESS && err != MEMIF_ERR_NOBUF)
+		return -err;
+	while (rx > 0 && (bufs[rx - 1].flags & MEMIF_BUFFER_FLAG_NEXT) && more < max_extra) {
+		uint16_t one = 0;
+		memif_rx_burst(conn, qid, &bufs[rx], 1, &one);
+		if (one == 0)
+			break;
+		rx += one;
+		more += one;
+	}
+	uint32_t off = 0, pkts = 0;
+	int in_chain = 0;
+	for (uint16_t i = 0; i < rx; i++) {
+		uint32_t len = bufs[i].len;
+		if (off + len > dst_cap)
+			len = dst_cap - off;
+		memcpy(dst + off, bufs[i].data, len);
+		off += len;
+		if (in_chain)
+			lens[pkts - 1] += len;
+		else if (pkts < max_pkts)
+			lens[pkts++] = len;
+		in_chain = (bufs[i].flags & MEMIF_BUFFER_FLAG_NEXT) != 0;
+	}
+	if (rx > 0) {
+		err = memif_refill_queue(conn, qid, rx, 0);
+		if (err != MEMIF_ERR_SUCCESS)
+			return -err;
+	}
+	return (int)pkts;
+}
+
 // Allocate memif buffers and return pointer to next free buffer
 static int
 govpp_memif_buffer_alloc(memif_conn_handle_t conn, uint16_t qid,
@@ -1049,6 +1094,48 @@ func (memif *Memif) RxBurst(queueID uint8, count uint16) (packets []RawPacketDat
 // Close removes the memif interface. If the memif is in the connected state,
 // the connection is first properly closed.
 // Do not access memif after it is closed, let garbage collector to remove it.
+// RxBurstInto receives packets from queue queueID and copies them back to back into buf,
+// storing the length of each packet in lens, and returns the number of packets copied.
+// Unlike RxBurst it makes a single cgo call and allocates nothing per packet, which matters
+// at millions of packets per second. It asks for no more buffers than len(lens) and
+// len(buf)/bufferSize allow, so every received packet fits; a buffer chain is copied whole.
+func (memif *Memif) RxBurstInto(queueID uint8, buf []byte, lens []uint32) (n int, err error) {
+	if int(queueID) >= len(memif.rxQueueBufs) {
+		return 0, ErrQueueID
+	}
+	const maxChainTail = 16
+	bufSize := memif.bufferSize
+	if bufSize <= 0 || len(buf) < (maxChainTail+1)*bufSize || len(lens) == 0 {
+		return 0, ErrNoBuf
+	}
+	count := len(buf)/bufSize - maxChainTail
+	if count > len(lens) {
+		count = len(lens)
+	}
+	if count > 0xffff-maxChainTail {
+		count = 0xffff - maxChainTail
+	}
+	pb := &memif.rxQueueBufs[queueID]
+	if need := count + maxChainTail; pb.count < need {
+		newBuffers := C.realloc(unsafe.Pointer(pb.buffers), C.size_t(need*int(C.sizeof_memif_buffer_t)))
+		if newBuffers == nil {
+			return 0, ErrNoBuf
+		}
+		pb.buffers = (*C.memif_buffer_t)(newBuffers)
+		pb.count = need
+	}
+	// The count is returned rather than written through a pointer: passing the address of
+	// a Go local to C would make it escape to the heap on every call.
+	ret := C.govpp_rx_burst_into(memif.cHandle, C.uint16_t(queueID), pb.buffers,
+		C.uint16_t(count), C.uint16_t(maxChainTail),
+		(*C.uint8_t)(unsafe.Pointer(&buf[0])), C.uint32_t(len(buf)),
+		(*C.uint32_t)(unsafe.Pointer(&lens[0])), C.uint32_t(len(lens)))
+	if ret < 0 {
+		return 0, getMemifError(int(-ret))
+	}
+	return int(ret), nil
+}
+
 func (memif *Memif) Close() error {
 	log.WithField("ifName", memif.IfName).Debug("Closing the memif interface")
 
