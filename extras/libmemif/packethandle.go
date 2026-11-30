@@ -27,8 +27,15 @@ type memoizedPacket struct {
 	ci   gopacket.CaptureInfo
 }
 
+// BurstHandler reads and writes packets in bursts. *Memif implements it; accepting the
+// interface lets callers unit-test code that uses a packet handle without a real memif.
+type BurstHandler interface {
+	RxBurst(queueID uint8, count uint16) (packets []RawPacketData, err error)
+	TxBurst(queueID uint8, packets []RawPacketData) (count uint16, err error)
+}
+
 type MemifPacketHandle struct {
-	memif   *Memif
+	handler BurstHandler
 	queueId uint8
 	rxCount uint16
 
@@ -45,12 +52,17 @@ type MemifPacketHandle struct {
 // Create new GoPacket packet handle from libmemif queue. rxCount determines how many packets will be read
 // at once, minimum value is 1
 func (memif *Memif) NewPacketHandle(queueId uint8, rxCount uint16) *MemifPacketHandle {
+	return NewPacketHandle(memif, queueId, rxCount)
+}
+
+// NewPacketHandle creates a GoPacket packet handle reading from and writing to the given burst handler.
+func NewPacketHandle(burstHandler BurstHandler, queueId uint8, rxCount uint16) *MemifPacketHandle {
 	if rxCount == 0 {
 		rxCount = 1
 	}
 
 	return &MemifPacketHandle{
-		memif:   memif,
+		handler: burstHandler,
 		queueId: queueId,
 		rxCount: rxCount,
 	}
@@ -71,7 +83,7 @@ func (handle *MemifPacketHandle) ReadPacketData() (data []byte, ci gopacket.Capt
 	queueLen := len(handle.packetQueue)
 
 	if queueLen == 0 {
-		packets, burstErr := handle.memif.RxBurst(handle.queueId, handle.rxCount)
+		packets, burstErr := handle.handler.RxBurst(handle.queueId, handle.rxCount)
 		packetsLen := len(packets)
 
 		if burstErr != nil {
@@ -119,7 +131,7 @@ func (handle *MemifPacketHandle) WritePacketData(data []byte) (err error) {
 		return
 	}
 
-	count, err := handle.memif.TxBurst(handle.queueId, []RawPacketData{data})
+	count, err := handle.handler.TxBurst(handle.queueId, []RawPacketData{data})
 
 	if err != nil {
 		return

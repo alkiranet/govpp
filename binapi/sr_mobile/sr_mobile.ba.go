@@ -11,13 +11,13 @@
 package sr_mobile
 
 import (
-	api "go.fd.io/govpp/api"
-	_ "go.fd.io/govpp/binapi/interface_types"
-	ip_types "go.fd.io/govpp/binapi/ip_types"
-	_ "go.fd.io/govpp/binapi/sr"
-	sr_mobile_types "go.fd.io/govpp/binapi/sr_mobile_types"
-	_ "go.fd.io/govpp/binapi/sr_types"
-	codec "go.fd.io/govpp/codec"
+	api "github.com/alkiranet/govpp/api"
+	_ "github.com/alkiranet/govpp/binapi/interface_types"
+	ip_types "github.com/alkiranet/govpp/binapi/ip_types"
+	_ "github.com/alkiranet/govpp/binapi/sr"
+	sr_mobile_types "github.com/alkiranet/govpp/binapi/sr_mobile_types"
+	_ "github.com/alkiranet/govpp/binapi/sr_types"
+	codec "github.com/alkiranet/govpp/codec"
 )
 
 // This is a compile-time assertion to ensure that this generated file

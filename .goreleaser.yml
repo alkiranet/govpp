@@ -24,12 +24,12 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X go.fd.io/govpp/version.version=v{{.Version}}
-      - -X go.fd.io/govpp/version.commit={{.FullCommit}}
-      - -X go.fd.io/govpp/version.branch={{.Branch}}
-      - -X go.fd.io/govpp/version.buildStamp={{.Timestamp}}
-      - -X go.fd.io/govpp/version.buildUser={{if index .Env "USER"}}{{.Env.USER}}{{else}}goreleaser{{end}}
-      - -X go.fd.io/govpp/version.buildHost={{if index .Env "HOSTNAME"}}{{.Env.HOSTNAME}}{{else}}goreleaser{{end}}
+      - -X github.com/alkiranet/govpp/version.version=v{{.Version}}
+      - -X github.com/alkiranet/govpp/version.commit={{.FullCommit}}
+      - -X github.com/alkiranet/govpp/version.branch={{.Branch}}
+      - -X github.com/alkiranet/govpp/version.buildStamp={{.Timestamp}}
+      - -X github.com/alkiranet/govpp/version.buildUser={{if index .Env "USER"}}{{.Env.USER}}{{else}}goreleaser{{end}}
+      - -X github.com/alkiranet/govpp/version.buildHost={{if index .Env "HOSTNAME"}}{{.Env.HOSTNAME}}{{else}}goreleaser{{end}}
 
 archives:
   - id: govpp-archive
@@ -57,9 +57,9 @@ dockers:
   - dockerfile: Dockerfile.govpp
     skip_push: auto
     image_templates:
-      - "ghcr.io/fdio/govpp:{{ .Tag }}"
-      - "{{if not .Prerelease}}ghcr.io/fdio/govpp:v{{ .Major }}.{{ .Minor }}{{end}}"
-      - "{{if not .Prerelease}}ghcr.io/fdio/govpp:latest{{end}}"
+      - "ghcr.io/alkiranet/govpp:{{ .Tag }}"
+      - "{{if not .Prerelease}}ghcr.io/alkiranet/govpp:v{{ .Major }}.{{ .Minor }}{{end}}"
+      - "{{if not .Prerelease}}ghcr.io/alkiranet/govpp:latest{{end}}"
     build_flag_templates:
       - "--pull"
       - "--label=org.opencontainers.image.created={{.Date}}"
@@ -75,7 +75,7 @@ sboms:
 
 release:
   github:
-    owner: FDio
+    owner: alkiranet
     name: govpp
   ids:
     - govpp-archive

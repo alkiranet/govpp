@@ -3,9 +3,9 @@ package performance
 import (
 	"testing"
 
-	"go.fd.io/govpp/binapi/memclnt"
+	"github.com/alkiranet/govpp/binapi/memclnt"
 
-	"go.fd.io/govpp/test/vpptesting"
+	"github.com/alkiranet/govpp/test/vpptesting"
 )
 
 func BenchmarkBinapiControlPing(b *testing.B) {
