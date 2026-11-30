@@ -488,6 +488,11 @@ type Context struct {
 	nextMemifIndex int
 
 	wg sync.WaitGroup /* wait-group for pollEvents() */
+
+	// pollMu serializes the operations that change libmemif state outside the event loop
+	// (create, close, cleanup). libmemif is not thread-safe, so they pause the loop first.
+	pollMu  sync.Mutex
+	polling bool // pollEvents is running; guarded by pollMu
 }
 
 type txPacketBuffer struct {
@@ -551,9 +556,8 @@ func Init(appName string) error {
 	// Initialize the map of memory interfaces.
 	context.memifs = make(map[int]*Memif)
 
-	// Start event polling.
-	context.wg.Add(1)
-	go pollEvents(&socketHandler, C.int(-1))
+	// Event polling starts once a socket exists (CreateInterface): polling a NULL socket
+	// returns at once and would spin a core.
 
 	context.initialized = true
 	log.Debug("libmemif library was initialized")
@@ -562,34 +566,42 @@ func Init(appName string) error {
 
 // Cleanup cleans up all the resources allocated by libmemif.
 func Cleanup() error {
-	context.lock.Lock()
-	defer context.lock.Unlock()
+	context.pollMu.Lock()
+	defer context.pollMu.Unlock()
 
-	if !context.initialized {
+	context.lock.RLock()
+	initialized := context.initialized
+	memifs := make([]*Memif, 0, len(context.memifs))
+	for _, memif := range context.memifs {
+		memifs = append(memifs, memif)
+	}
+	context.lock.RUnlock()
+	if !initialized {
 		return ErrNotInit
 	}
 
 	log.Debug("Closing libmemif library")
 
-	// Delete all active interfaces.
-	for _, memif := range context.memifs {
-		memif.Close()
+	// Stop the event loop before touching libmemif state from this goroutine.
+	pausePolling()
+
+	// Delete all active interfaces. Not under context.lock: memif_delete runs the
+	// disconnect callback, which takes it.
+	for _, memif := range memifs {
+		if err := memif.deleteC(); err != nil {
+			log.WithField("err", err).Debug("memif_delete failed")
+		}
 	}
 
-	// Stop the event loop (if supported by C-libmemif).
-	errCode := C.memif_cancel_poll_event(socketHandler)
-	err := getMemifError(int(errCode))
-
-	if err == nil {
-		log.Debug("Waiting for pollEvents() to stop...")
-		context.wg.Wait()
-		log.Debug("pollEvents() has stopped...")
-	} else {
-		log.WithField("err", err).Debug("NOT Waiting for pollEvents to stop...")
-	}
+	context.lock.Lock()
+	defer context.lock.Unlock()
+	context.memifs = make(map[int]*Memif)
 
 	// Run cleanup for C-libmemif.
-	err = getMemifError(int(C.memif_delete_socket(&socketHandler)))
+	var err error
+	if socketHandler != nil {
+		err = getMemifError(int(C.memif_delete_socket(&socketHandler)))
+	}
 	if err == nil {
 		context.initialized = false
 		log.Debug("libmemif library was closed")
@@ -598,11 +610,42 @@ func Cleanup() error {
 	return err
 }
 
+// pausePolling stops pollEvents so that the caller can change libmemif state: libmemif is
+// not thread-safe and the event loop dereferences connections and sockets. The caller holds
+// context.pollMu and must NOT hold context.lock, because the loop may be inside a callback
+// that is waiting for it. Never call it from a memif callback.
+func pausePolling() {
+	if !context.polling {
+		return
+	}
+	if err := getMemifError(int(C.memif_cancel_poll_event(socketHandler))); err != nil {
+		log.WithField("err", err).Warn("memif_cancel_poll_event failed, event loop keeps running")
+		return
+	}
+	context.wg.Wait()
+	context.polling = false
+}
+
+// resumePolling restarts pollEvents if a socket exists. The caller holds context.pollMu.
+func resumePolling() {
+	if context.polling || socketHandler == nil {
+		return
+	}
+	context.polling = true
+	context.wg.Add(1)
+	go pollEvents(&socketHandler, C.int(-1))
+}
+
 // CreateInterface creates a new memif interface with the given configuration.
 // The same callbacks can be used with multiple memifs. The first callback input
 // argument (*Memif) can be used to tell which memif the callback was triggered for.
 // The method is thread-safe.
 func CreateInterface(config *MemifConfig, callbacks *MemifCallbacks) (memif *Memif, err error) {
+	context.pollMu.Lock()
+	defer context.pollMu.Unlock()
+	pausePolling()
+	defer resumePolling()
+
 	context.lock.Lock()
 	defer context.lock.Unlock()
 
@@ -1136,7 +1179,27 @@ func (memif *Memif) RxBurstInto(queueID uint8, buf []byte, lens []uint32) (n int
 	return int(ret), nil
 }
 
+// It pauses the libmemif event loop while the interface is deleted, so it must not be called
+// from a memif callback.
 func (memif *Memif) Close() error {
+	context.pollMu.Lock()
+	defer context.pollMu.Unlock()
+	pausePolling()
+	defer resumePolling()
+
+	err := memif.deleteC()
+
+	context.lock.Lock()
+	defer context.lock.Unlock()
+	// Unregister the interface from the context.
+	delete(context.memifs, memif.ifIndex)
+	log.WithField("ifName", memif.IfName).Debug("memif interface was closed")
+
+	return err
+}
+
+// deleteC deletes the interface in C-libmemif. The event loop must be paused.
+func (memif *Memif) deleteC() error {
 	log.WithField("ifName", memif.IfName).Debug("Closing the memif interface")
 
 	// Delete memif from C-libmemif.
@@ -1149,13 +1212,6 @@ func (memif *Memif) Close() error {
 		// Close file descriptor stopQPollFd.
 		C.close(C.int(memif.stopQPollFd))
 	}
-
-	context.lock.Lock()
-	defer context.lock.Unlock()
-	// Unregister the interface from the context.
-	delete(context.memifs, memif.ifIndex)
-	log.WithField("ifName", memif.IfName).Debug("memif interface was closed")
-
 	return err
 }
 
