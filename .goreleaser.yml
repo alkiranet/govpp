@@ -57,9 +57,9 @@ dockers:
   - dockerfile: Dockerfile.govpp
     skip_push: auto
     image_templates:
-      - "ghcr.io/fdio/govpp:{{ .Tag }}"
-      - "{{if not .Prerelease}}ghcr.io/fdio/govpp:v{{ .Major }}.{{ .Minor }}{{end}}"
-      - "{{if not .Prerelease}}ghcr.io/fdio/govpp:latest{{end}}"
+      - "ghcr.io/alkiranet/govpp:{{ .Tag }}"
+      - "{{if not .Prerelease}}ghcr.io/alkiranet/govpp:v{{ .Major }}.{{ .Minor }}{{end}}"
+      - "{{if not .Prerelease}}ghcr.io/alkiranet/govpp:latest{{end}}"
     build_flag_templates:
       - "--pull"
       - "--label=org.opencontainers.image.created={{.Date}}"
@@ -75,7 +75,7 @@ sboms:
 
 release:
   github:
-    owner: FDio
+    owner: alkiranet
     name: govpp
   ids:
     - govpp-archive
