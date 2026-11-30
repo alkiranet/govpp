@@ -419,9 +419,9 @@ type Memif struct {
 	MemifMeta
 
 	// Per-library references
-	ifIndex int                     // index used in the Go-libmemif context (Context.memifs)
-	cHandle C.memif_conn_handle_t   // connection handle used in C-libmemif
-	sHandle C.memif_socket_handle_t // socket handle used in C-libmemif
+	ifIndex int                   // index used in the Go-libmemif context (Context.memifs)
+	cHandle C.memif_conn_handle_t // connection handle used in C-libmemif
+	sock    *memifSocket          // the socket (file) this interface uses
 
 	// Callbacks
 	callbacks *MemifCallbacks
@@ -487,13 +487,30 @@ type Context struct {
 	memifs         map[int] /* ifIndex */ *Memif /* slice of all active memif interfaces */
 	nextMemifIndex int
 
-	wg sync.WaitGroup /* wait-group for pollEvents() */
-
-	// pollMu serializes the operations that change libmemif state outside the event loop
-	// (create, close, cleanup). libmemif is not thread-safe, so they pause the loop first.
+	// pollMu serializes the operations that change libmemif state outside the event loops
+	// (create, close, cleanup). libmemif is not thread-safe, so they pause the loops first.
+	// It also guards sockets.
 	pollMu  sync.Mutex
-	polling bool // pollEvents is running; guarded by pollMu
+	sockets map[string]*memifSocket // by socket file
 }
+
+// memifSocket is one libmemif socket (one socket file) and its event loop. Interfaces with
+// the same socket file share it, as libmemif intends (they differ by interface ID); it is
+// deleted together with its last interface. All fields are guarded by Context.pollMu.
+type memifSocket struct {
+	path     string
+	isMaster bool
+	handle   C.memif_socket_handle_t
+	refs     int
+	polling  bool
+	stop     chan struct{}  // closed to stop pollEvents
+	wg       sync.WaitGroup // pollEvents of this socket
+}
+
+// pollTimeoutMs bounds how long pausePolling waits for an event loop to notice its stop
+// channel. memif_cancel_poll_event cannot be used to pause: libmemif never reads its eventfd
+// back, so a restarted loop would see the cancel again and exit at once.
+const pollTimeoutMs = 100
 
 type txPacketBuffer struct {
 	packets []RawPacketData
@@ -515,9 +532,7 @@ var (
 	log *logger.Logger
 
 	// Global Go-libmemif context.
-	context = &Context{initialized: false}
-
-	socketHandler C.memif_socket_handle_t
+	context = &Context{initialized: false, sockets: map[string]*memifSocket{}}
 )
 
 // init initializes global logger, which logs debug level messages to stdout.
@@ -556,8 +571,8 @@ func Init(appName string) error {
 	// Initialize the map of memory interfaces.
 	context.memifs = make(map[int]*Memif)
 
-	// Event polling starts once a socket exists (CreateInterface): polling a NULL socket
-	// returns at once and would spin a core.
+	// Event polling starts per socket, once it exists (CreateInterface): polling a NULL
+	// socket returns at once and would spin a core.
 
 	context.initialized = true
 	log.Debug("libmemif library was initialized")
@@ -599,8 +614,10 @@ func Cleanup() error {
 
 	// Run cleanup for C-libmemif.
 	var err error
-	if socketHandler != nil {
-		err = getMemifError(int(C.memif_delete_socket(&socketHandler)))
+	for _, s := range context.sockets {
+		if e := deleteSocket(s); e != nil && err == nil {
+			err = e
+		}
 	}
 	if err == nil {
 		context.initialized = false
@@ -615,25 +632,39 @@ func Cleanup() error {
 // context.pollMu and must NOT hold context.lock, because the loop may be inside a callback
 // that is waiting for it. Never call it from a memif callback.
 func pausePolling() {
-	if !context.polling {
-		return
+	for _, s := range context.sockets {
+		if !s.polling {
+			continue
+		}
+		close(s.stop)
+		s.wg.Wait()
+		s.polling = false
 	}
-	if err := getMemifError(int(C.memif_cancel_poll_event(socketHandler))); err != nil {
-		log.WithField("err", err).Warn("memif_cancel_poll_event failed, event loop keeps running")
-		return
-	}
-	context.wg.Wait()
-	context.polling = false
 }
 
-// resumePolling restarts pollEvents if a socket exists. The caller holds context.pollMu.
+// resumePolling restarts the event loop of every socket. The caller holds context.pollMu.
 func resumePolling() {
-	if context.polling || socketHandler == nil {
-		return
+	for _, s := range context.sockets {
+		if s.polling || s.handle == nil {
+			continue
+		}
+		s.polling = true
+		s.stop = make(chan struct{})
+		s.wg.Add(1)
+		go pollEvents(s, s.stop, C.int(pollTimeoutMs))
 	}
-	context.polling = true
-	context.wg.Add(1)
-	go pollEvents(&socketHandler, C.int(-1))
+}
+
+// deleteSocket deletes a socket in C-libmemif and forgets it. Its event loop must be
+// paused and it must have no interfaces left. The caller holds context.pollMu.
+func deleteSocket(s *memifSocket) error {
+	delete(context.sockets, s.path)
+	if s.handle == nil {
+		return nil
+	}
+	err := getMemifError(int(C.memif_delete_socket(&s.handle)))
+	log.WithFields(logger.Fields{"socket": s.path, "err": err}).Debug("memif socket deleted")
+	return err
 }
 
 // CreateInterface creates a new memif interface with the given configuration.
@@ -709,17 +740,30 @@ func CreateInterface(config *MemifConfig, callbacks *MemifCallbacks) (memif *Mem
 		sockargs.connection_request_timer.it_interval.tv_sec = 2
 		sockargs.connection_request_timer.it_interval.tv_nsec = 0
 	*/
-	// - socket file name
-	if config.SocketFilename != "" {
-		log.WithField("name", config.SocketFilename).Debug("A new memif socket was created")
-		//errCode := C.govpp_memif_create_socket(&memif.sHandle, sockargs)
-		errCode := C.govpp_memif_create_socket(&socketHandler, sockargs)
-		if getMemifError(int(errCode)) != nil {
-			err = getMemifError(int(errCode))
-			return nil, err
-		}
+	// - socket file: interfaces on the same file share one libmemif socket
+	sock := context.sockets[config.SocketFilename]
+	if sock != nil && sock.isMaster != config.IsMaster {
+		log.WithField("name", config.SocketFilename).
+			Error("memif socket already used with the other role (master/slave)")
+		return nil, ErrInvalArgs
 	}
-	args.socket = socketHandler
+	if sock == nil {
+		sock = &memifSocket{path: config.SocketFilename, isMaster: config.IsMaster}
+		if config.SocketFilename != "" {
+			errCode := C.govpp_memif_create_socket(&sock.handle, sockargs)
+			if err = getMemifError(int(errCode)); err != nil {
+				return nil, err
+			}
+			log.WithField("name", config.SocketFilename).Debug("A new memif socket was created")
+		}
+		context.sockets[config.SocketFilename] = sock
+	}
+	defer func() {
+		if err != nil && sock.refs == 0 {
+			_ = deleteSocket(sock) // created for this interface only
+		}
+	}()
+	args.socket = sock.handle
 	// - interface ID
 	args.interface_id = C.uint32_t(config.ConnID)
 	// - interface name
@@ -766,6 +810,8 @@ func CreateInterface(config *MemifConfig, callbacks *MemifCallbacks) (memif *Mem
 	}
 
 	// Register the new memif.
+	sock.refs++
+	memif.sock = sock
 	context.memifs[memif.ifIndex] = memif
 	context.nextMemifIndex++
 	log.WithField("ifName", config.IfName).Debug("A new memif interface was created")
@@ -1188,6 +1234,14 @@ func (memif *Memif) Close() error {
 	defer resumePolling()
 
 	err := memif.deleteC()
+	if s := memif.sock; s != nil {
+		if s.refs--; s.refs == 0 {
+			if e := deleteSocket(s); e != nil && err == nil {
+				err = e
+			}
+		}
+		memif.sock = nil
+	}
 
 	context.lock.Lock()
 	defer context.lock.Unlock()
@@ -1280,10 +1334,15 @@ func (memif *Memif) closeQueues() {
 }
 
 // pollEvents repeatedly polls for a libmemif event.
-func pollEvents(sock *C.memif_socket_handle_t, timeout C.int) {
-	defer context.wg.Done()
+func pollEvents(s *memifSocket, stop <-chan struct{}, timeout C.int) {
+	defer s.wg.Done()
 	for {
-		errCode := C.memif_poll_event(*sock, timeout)
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		errCode := C.memif_poll_event(s.handle, timeout)
 		err := getMemifError(int(errCode))
 		if err == ErrPollCanceled {
 			return
