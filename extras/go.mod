@@ -6,7 +6,7 @@ require (
 	github.com/google/gopacket v1.1.17
 	github.com/pkg/profile v1.7.0
 	github.com/sirupsen/logrus v1.9.3
-	github.com/alkiranet/govpp v0.9.0
+	github.com/alkiranet/govpp v0.13.0-alkira.1
 )
 
 require (
