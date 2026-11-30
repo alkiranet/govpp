@@ -49,6 +49,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOSTNAME: github
+          # The commit also carries extras/<ver> (Go submodule tag), which goreleaser would
+          # pick and reject ('/' is not valid in a version): release the tag that was pushed.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
 
       - name: "Release Snapshot"
         if: success() && !startsWith(github.ref, 'refs/tags/v')
@@ -59,6 +62,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOSTNAME: github
+          # Snapshot builds publish nothing; a fixed version keeps goreleaser off the nearest
+          # tag, which can be extras/<ver> and is rejected as a version.
+          GORELEASER_CURRENT_TAG: v0.0.0-snapshot
 
       - name: "Upload Artifacts"
         uses: actions/upload-artifact@v5
