@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"go.fd.io/govpp/api"
+	"github.com/alkiranet/govpp/api"
 )
 
 // default buffer size
